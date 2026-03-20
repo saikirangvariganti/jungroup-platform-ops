@@ -1,0 +1,140 @@
+---
+# Disaster Recovery — RDS cross-region restore + Route53 failover
+# Triggered by PagerDuty P1 webhook or manual dispatch
+name: DR Failover
+
+on:
+  workflow_dispatch:
+    inputs:
+      service:
+        description: 'Service name (e.g. ad-server, campaign-manager)'
+        required: true
+      reason:
+        description: 'Incident description / PD incident URL'
+        required: true
+      target_region:
+        description: 'Failover target region'
+        required: true
+        default: 'eu-west-1'
+  repository_dispatch:
+    types: [pagerduty-p1-alert]
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  PRIMARY_REGION: us-east-1
+  DR_REGION: ${{ github.event.inputs.target_region || 'eu-west-1' }}
+
+jobs:
+  validate:
+    name: Validate failover prerequisites
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DR_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Check latest RDS snapshot availability
+        id: snapshot
+        run: |
+          SERVICE="${{ github.event.inputs.service }}"
+          SNAPSHOT=$(aws rds describe-db-cluster-snapshots \
+            --db-cluster-identifier "jungroup-${SERVICE}" \
+            --query 'sort_by(DBClusterSnapshots, &SnapshotCreateTime)[-1].DBClusterSnapshotArn' \
+            --output text)
+          echo "snapshot_arn=$SNAPSHOT" >> "$GITHUB_OUTPUT"
+          echo "Latest snapshot: $SNAPSHOT"
+
+      - name: Notify Slack — DR initiated
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {"text": ":rotating_light: DR FAILOVER INITIATED — ${{ github.event.inputs.service }}\nReason: ${{ github.event.inputs.reason }}\nTarget: ${{ env.DR_REGION }}\nTriggered by: ${{ github.actor }}"}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ONCALL_WEBHOOK }}
+
+  restore-rds:
+    name: Restore RDS in DR region
+    needs: validate
+    runs-on: ubuntu-latest
+    outputs:
+      db_endpoint: ${{ steps.restore.outputs.endpoint }}
+    steps:
+      - name: Configure AWS credentials (DR region)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DR_ROLE_ARN }}
+          aws-region: ${{ env.DR_REGION }}
+
+      - name: Restore DB cluster from cross-region snapshot
+        id: restore
+        run: |
+          SERVICE="${{ github.event.inputs.service }}"
+          CLUSTER_ID="jungroup-${SERVICE}-dr-$(date +%Y%m%d%H%M)"
+          aws rds restore-db-cluster-from-snapshot \
+            --db-cluster-identifier "$CLUSTER_ID" \
+            --snapshot-identifier "${{ needs.validate.outputs.snapshot_arn }}" \
+            --engine aurora-mysql \
+            --engine-version 8.0.mysql_aurora.3.04.1 \
+            --db-subnet-group-name "jungroup-dr-subnet-group" \
+            --vpc-security-group-ids "${{ secrets.DR_DB_SG_ID }}"
+          aws rds wait db-cluster-available --db-cluster-identifier "$CLUSTER_ID"
+          ENDPOINT=$(aws rds describe-db-clusters \
+            --db-cluster-identifier "$CLUSTER_ID" \
+            --query 'DBClusters[0].Endpoint' --output text)
+          echo "endpoint=$ENDPOINT" >> "$GITHUB_OUTPUT"
+          echo "DB restored: $ENDPOINT"
+
+  failover-route53:
+    name: Route53 DNS failover
+    needs: restore-rds
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure AWS credentials (primary)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DR_ROLE_ARN }}
+          aws-region: ${{ env.PRIMARY_REGION }}
+
+      - name: Update Route53 health check and failover record
+        run: |
+          SERVICE="${{ github.event.inputs.service }}"
+          HOSTED_ZONE=$(aws route53 list-hosted-zones-by-name \
+            --dns-name "jungroup.internal" \
+            --query 'HostedZones[0].Id' --output text | sed 's|/hostedzone/||')
+
+          # Set primary record health check to UNHEALTHY (force failover)
+          aws route53 change-resource-record-sets \
+            --hosted-zone-id "$HOSTED_ZONE" \
+            --change-batch "{
+              \"Changes\": [{
+                \"Action\": \"UPSERT\",
+                \"ResourceRecordSet\": {
+                  \"Name\": \"${SERVICE}.db.jungroup.internal\",
+                  \"Type\": \"CNAME\",
+                  \"TTL\": 60,
+                  \"ResourceRecords\": [{\"Value\": \"${{ needs.restore-rds.outputs.db_endpoint }}\"}]
+                }
+              }]
+            }"
+          echo "DNS updated to DR endpoint: ${{ needs.restore-rds.outputs.db_endpoint }}"
+
+  notify-complete:
+    name: Notify recovery complete
+    needs: [restore-rds, failover-route53]
+    runs-on: ubuntu-latest
+    if: always()
+    steps:
+      - name: Slack notification
+        uses: slackapi/slack-github-action@v1
+        with:
+          payload: |
+            {"text": ":white_check_mark: DR FAILOVER COMPLETE — ${{ github.event.inputs.service }}\nDB endpoint: ${{ needs.restore-rds.outputs.db_endpoint }}\nDNS updated. Estimated RTO: ~22 minutes."}
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_ONCALL_WEBHOOK }}

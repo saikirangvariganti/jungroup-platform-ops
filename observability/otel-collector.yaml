@@ -1,0 +1,114 @@
+---
+# OpenTelemetry Collector — DaemonSet collecting traces from Ruby/Elixir/Python services
+# Exports to: Grafana Tempo (traces), Prometheus (metrics), Loki (logs)
+apiVersion: opentelemetry.io/v1alpha1
+kind: OpenTelemetryCollector
+metadata:
+  name: platform-otel-collector
+  namespace: observability
+spec:
+  mode: DaemonSet
+
+  config: |
+    receivers:
+      otlp:
+        protocols:
+          grpc:
+            endpoint: 0.0.0.0:4317
+          http:
+            endpoint: 0.0.0.0:4318
+
+      # Ruby (OTLP via opentelemetry-sdk gem)
+      # Elixir (OTLP via opentelemetry_exporter_otlp)
+      # Python (OTLP via opentelemetry-exporter-otlp)
+      # All use OTLP — same receiver handles all three runtimes
+
+      prometheus:
+        config:
+          scrape_configs:
+            - job_name: 'kubernetes-pods'
+              kubernetes_sd_configs:
+                - role: pod
+              relabel_configs:
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+                  action: keep
+                  regex: "true"
+                - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_port]
+                  action: replace
+                  target_label: __address__
+                  regex: (.+)
+                  replacement: $${1}
+
+      k8s_events:
+        auth_type: serviceAccount
+        namespaces: [jungroup-production, jungroup-staging]
+
+    processors:
+      batch:
+        timeout: 5s
+        send_batch_size: 1000
+        send_batch_max_size: 2000
+
+      memory_limiter:
+        check_interval: 1s
+        limit_mib: 512
+        spike_limit_mib: 128
+
+      resource:
+        attributes:
+          - key: cluster.name
+            value: jungroup-prod
+            action: upsert
+          - key: deployment.environment
+            from_attribute: k8s.namespace.name
+            action: upsert
+
+      # Filter out health check noise
+      filter:
+        error_mode: ignore
+        traces:
+          span:
+            - 'attributes["http.url"] == "/health" or attributes["http.url"] == "/metrics"'
+
+    exporters:
+      otlp/tempo:
+        endpoint: grafana-tempo.observability.svc.cluster.local:4317
+        tls:
+          insecure: true
+
+      prometheusremotewrite:
+        endpoint: http://prometheus.observability.svc.cluster.local:9090/api/v1/write
+
+      loki:
+        endpoint: http://loki.observability.svc.cluster.local:3100/loki/api/v1/push
+        labels:
+          resource:
+            service.name: "service_name"
+            k8s.namespace.name: "namespace"
+
+    service:
+      pipelines:
+        traces:
+          receivers: [otlp]
+          processors: [memory_limiter, filter, resource, batch]
+          exporters: [otlp/tempo]
+        metrics:
+          receivers: [otlp, prometheus]
+          processors: [memory_limiter, resource, batch]
+          exporters: [prometheusremotewrite]
+        logs:
+          receivers: [otlp, k8s_events]
+          processors: [memory_limiter, resource, batch]
+          exporters: [loki]
+
+  resources:
+    limits:
+      cpu: 500m
+      memory: 512Mi
+    requests:
+      cpu: 100m
+      memory: 256Mi
+
+  tolerations:
+    - key: node-role.kubernetes.io/master
+      effect: NoSchedule

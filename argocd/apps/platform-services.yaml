@@ -1,0 +1,97 @@
+---
+# ArgoCD ApplicationSet — auto-discovers all services from helm/services/
+# Deploys to AWS EKS (staging) and GCP GKE (production)
+apiVersion: argoproj.io/v1alpha1
+kind: ApplicationSet
+metadata:
+  name: platform-services
+  namespace: argocd
+spec:
+  generators:
+    - matrix:
+        generators:
+          - git:
+              repoURL: https://github.com/saikirangvariganti/jungroup-platform-ops
+              revision: HEAD
+              directories:
+                - path: helm/services/*
+          - list:
+              elements:
+                - env: staging
+                  cluster: https://kubernetes.default.svc
+                  namespace: jungroup-staging
+                - env: production
+                  cluster: https://gke-prod.jungroup.internal
+                  namespace: jungroup-production
+
+  template:
+    metadata:
+      name: "{{path.basename}}-{{env}}"
+      annotations:
+        notifications.argoproj.io/subscribe.on-sync-failed.slack: platform-alerts
+        notifications.argoproj.io/subscribe.on-health-degraded.slack: platform-alerts
+    spec:
+      project: jungroup
+
+      source:
+        repoURL: https://github.com/saikirangvariganti/jungroup-platform-ops
+        targetRevision: HEAD
+        path: "helm/services/{{path.basename}}"
+        helm:
+          releaseName: "{{path.basename}}-{{env}}"
+          valueFiles:
+            - ../../platform-base/values.yaml
+            - values.yaml
+            - "values-{{env}}.yaml"
+
+      destination:
+        server: "{{cluster}}"
+        namespace: "{{namespace}}"
+
+      syncPolicy:
+        automated:
+          prune: true
+          selfHeal: true
+          allowEmpty: false
+        syncOptions:
+          - CreateNamespace=true
+          - PrunePropagationPolicy=foreground
+          - ServerSideApply=true
+        retry:
+          limit: 3
+          backoff:
+            duration: 15s
+            factor: 2
+            maxDuration: 5m
+
+      ignoreDifferences:
+        - group: apps
+          kind: Deployment
+          jsonPointers:
+            - /spec/replicas
+        - group: autoscaling
+          kind: HorizontalPodAutoscaler
+          jqPathExpressions:
+            - .spec.metrics[] | select(.type == "ContainerResource")
+
+---
+# KEDA ScaledObject — ad-serving autoscaling driven by SQS queue depth
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ad-server-scaler
+  namespace: jungroup-production
+spec:
+  scaleTargetRef:
+    name: ad-server
+  minReplicaCount: 2
+  maxReplicaCount: 50
+  cooldownPeriod: 60
+  triggers:
+    - type: aws-sqs-queue
+      metadata:
+        queueURL: https://sqs.us-east-1.amazonaws.com/ACCOUNT/ad-requests-queue
+        queueLength: "100"
+        awsRegion: us-east-1
+      authenticationRef:
+        name: keda-aws-credentials
